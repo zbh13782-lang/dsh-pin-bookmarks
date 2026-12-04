@@ -780,23 +780,36 @@ window.__ModuleLoader__.load({
        * @returns the stored rows, newest first.
        */
       function readStored(sessionId) {
-        try {
-          const raw = window.localStorage.getItem(keyOf(sessionId))
-          if (raw) {
+        let raw = null
+        try { raw = window.localStorage.getItem(keyOf(sessionId)) } catch (error) { raw = null }
+        // A key that exists is the board, even when its JSON cannot be read: falling
+        // through to the legacy key would trade the current pins for the old ones.
+        if (raw !== null) {
+          try {
             const parsed = JSON.parse(raw)
             return Array.isArray(parsed) ? parsed.map(isEntry).filter(Boolean) : []
+          } catch (error) {
+            return []
           }
-          // Pins made under the plugin's old name: take them once and copy them
-          // to the current key, so a rename never looks like data loss.
-          const legacyRaw = window.localStorage.getItem(LEGACY_STORAGE_PREFIX + String(sessionId))
-          if (!legacyRaw) return []
+        }
+        // Pins made under the plugin's old name: take them once and copy them
+        // to the current key, so a rename never looks like data loss. One bad
+        // legacy value must not wipe the board — leave the old key for a later
+        // read instead of copying nothing forward.
+        let legacyRaw = null
+        try { legacyRaw = window.localStorage.getItem(LEGACY_STORAGE_PREFIX + String(sessionId)) } catch (error) { return [] }
+        if (!legacyRaw) return []
+        let rows
+        try {
           const legacy = JSON.parse(legacyRaw)
-          const rows = Array.isArray(legacy) ? legacy.map(isEntry).filter(Boolean) : []
-          if (rows.length > 0) window.localStorage.setItem(keyOf(sessionId), JSON.stringify(rows))
-          return rows
+          rows = Array.isArray(legacy) ? legacy.map(isEntry).filter(Boolean) : []
         } catch (error) {
           return []
         }
+        if (rows.length > 0) {
+          try { window.localStorage.setItem(keyOf(sessionId), JSON.stringify(rows)) } catch (error) { /* copied next time */ }
+        }
+        return rows
       }
 
       /**
@@ -823,16 +836,29 @@ window.__ModuleLoader__.load({
       /** Apply one change in memory, persist it, tell this Session's readers; @returns whether it was stored. */
       function commit(sessionId, next) {
         const key = String(sessionId)
-        cache.set(key, next)
-        let stored = true
+        // Write first. A refused write (the quota, private mode) must not become
+        // the page's board: the next write merges from this cache, so a failed
+        // clear would otherwise persist as an empty board once space returns.
         try {
           window.localStorage.setItem(keyOf(key), JSON.stringify(next))
         } catch (error) {
-          stored = false
+          return false
         }
+        cache.set(key, next)
         const set = listeners.get(key)
         if (set) for (const listener of Array.from(set)) { try { listener() } catch (error) { /* keep others */ } }
-        return stored
+        return true
+      }
+
+      /**
+       * Drop one Session's cached board so the next read comes from storage.
+       * Another window wrote the key; this window's cache is now the stale one.
+       */
+      function forget(sessionId) {
+        const key = String(sessionId)
+        if (!cache.delete(key)) return
+        const set = listeners.get(key)
+        if (set) for (const listener of Array.from(set)) { try { listener() } catch (error) { /* keep others */ } }
       }
 
       return {
@@ -880,6 +906,7 @@ window.__ModuleLoader__.load({
         clear(sessionId) {
           return commit(sessionId, [])
         },
+        forget,
         subscribe(sessionId, listener) {
           const key = String(sessionId)
           let set = listeners.get(key)
@@ -897,7 +924,20 @@ window.__ModuleLoader__.load({
 
     /** Live entries of one Session. */
     function useEntries(sessionId) {
-      const subscribe = React.useCallback((listener) => board.subscribe(sessionId, listener), [sessionId])
+      const subscribe = React.useCallback((listener) => {
+        // One listener per mounted board, not per Session: two windows share the
+        // key and neither hears the other's writes. A change from outside drops
+        // this window's cache, so the snapshot it reads next is the stored one
+        // and cannot write the other window's pin back out of existence.
+        const stop = board.subscribe(sessionId, listener)
+        const onStorage = (event) => {
+          if (event.key !== null && event.key !== STORAGE_PREFIX + String(sessionId)
+            && event.key !== LEGACY_STORAGE_PREFIX + String(sessionId)) return
+          board.forget(sessionId)
+        }
+        window.addEventListener('storage', onStorage)
+        return () => { stop(); window.removeEventListener('storage', onStorage) }
+      }, [sessionId])
       const snapshot = React.useCallback(() => board.entries(sessionId), [sessionId])
       return React.useSyncExternalStore(subscribe, snapshot, snapshot)
     }
@@ -1377,10 +1417,24 @@ window.__ModuleLoader__.load({
        */
       const jumpTo = (entry) => {
         if (typeof entry.messageId !== 'string' || entry.messageId === '') return
-        /** The conversation's own key for this message, once the chat knows it. */
+        /**
+         * The conversation's own key for this message. The node table captured
+         * at this render is only the first answer: paging older history in does
+         * not update it, so a row that arrives mid-walk is found on the turn the
+         * pin recorded, which the chat stamps onto every row it mounts.
+         */
         const anchorKey = () => {
           const node = nodeForMessage(chatNodes, entry.messageId)
-          return node !== null && typeof node.key === 'string' ? node.key : ''
+          if (node !== null && typeof node.key === 'string') return node.key
+          const turn = Number.isSafeInteger(entry.turn) && entry.turn >= 0 ? entry.turn : NaN
+          if (!Number.isFinite(turn)) return ''
+          let rows
+          try { rows = document.querySelectorAll('[data-chat-turn="' + turn + '"][data-chat-anchor-key]') } catch (error) { return '' }
+          for (const row of rows) {
+            const key = row.getAttribute('data-chat-anchor-key') || ''
+            if (key !== '') return key
+          }
+          return ''
         }
         /** Scroll to the row, or null while it is not mounted. */
         const reveal = (behavior) => {
@@ -1428,11 +1482,18 @@ window.__ModuleLoader__.load({
         let pages = 0
         let seen = -1
         let stalls = 0
+        /**
+         * How much of the conversation is on screen. The node table this render
+         * closed over never grows, so the count has to come from the rows the
+         * chat has actually mounted.
+         */
+        const mountedRows = () => {
+          try { return document.querySelectorAll('[data-chat-anchor-key]').length } catch (error) { return seen }
+        }
         const step = () => {
           const row = reveal('instant')
           if (row !== null) { settle(row); return }
-          let count = 0
-          try { count = chatNodes.values().length } catch (error) { count = seen }
+          const count = mountedRows()
           // A page usually mounts more slowly than one sample, so a flat count only
           // counts towards a stall while the control is still there to click.
           if (count === seen && olderControl() !== null) stalls += 1
@@ -2004,7 +2065,10 @@ window.__ModuleLoader__.load({
       }
       const address = historyAddress(ctx, sessionId)
       const aborted = () => !!(signal && signal.aborted)
-      const remaining = new Set(ids)
+      // The caller's own set, not a copy: a pin handed to a walk already in
+      // flight lands here and is still paged for, instead of being declared
+      // unresolvable at the end of a search that never asked about it.
+      const remaining = ids
       const found = new Map()
       let throughSeq, beforeSeq
       try {
